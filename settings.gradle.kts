@@ -15,4 +15,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "QuotexAnalyzer"
+include(":app")
+
 
