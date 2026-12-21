@@ -22,6 +22,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,8 +32,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import java.time.LocalTime
-import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.delay
+import java.util.Calendar
+import java.util.Locale
 
 data class BinarySignal(
     val pair: String,
@@ -41,6 +43,7 @@ data class BinarySignal(
     val duration: String,
     val strengthLabel: String,
     val score: Int,
+    val marketStatus: String,
     val noMartingale: Boolean = true
 )
 
@@ -52,45 +55,84 @@ private fun evaluateSignal(
     emaDiffPips: Double,
     leadMinutes: Int = 2
 ): BinarySignal {
-    val now = LocalTime.now()
-    val entry = now.plusMinutes(leadMinutes.toLong()).format(DateTimeFormatter.ofPattern("HH:mm"))
+    val cal = Calendar.getInstance().apply {
+        add(Calendar.MINUTE, leadMinutes)
+    }
+    val entry = String.format(
+        Locale.US,
+        "%02d:%02d",
+        cal.get(Calendar.HOUR_OF_DAY),
+        cal.get(Calendar.MINUTE)
+    )
 
-    var score = 40
+    val validRsi = rsi in 0.0..100.0
+    val weakMarket = !validRsi || adx < 18.0 || kotlin.math.abs(emaDiffPips) < 0.5
+
+    if (weakMarket) {
+        val score = (adx * 1.5).toInt().coerceIn(5, 42)
+        return BinarySignal(
+            pair = pair.uppercase().ifBlank { "USDJPY" },
+            direction = "سوق غير جيد — تجنب الدخول",
+            entryTime = entry,
+            duration = duration,
+            strengthLabel = "غير مناسبة للدخول",
+            score = score,
+            marketStatus = "تذبذب أو ضعف زخم (ADX < 18 أو فرق EMA ضعيف)"
+        )
+    }
+
+    val bullishSetup = emaDiffPips >= 0.5 && rsi <= 65.0
+    val bearishSetup = emaDiffPips <= -0.5 && rsi >= 35.0
+
+    var score = 45
     val direction = when {
-        rsi <= 32.0 && emaDiffPips >= 0.0 -> {
-            score += 30
-            "CALL (شراء)"
+        bullishSetup && rsi <= 35.0 -> {
+            score += 35
+            "CALL (صعود)"
         }
-        rsi >= 68.0 && emaDiffPips <= 0.0 -> {
-            score += 30
-            "PUT (بيع)"
+        bearishSetup && rsi >= 65.0 -> {
+            score += 35
+            "PUT (هبوط)"
         }
-        emaDiffPips > 0.0 -> {
-            score += 10
-            "CALL (شراء)"
+        bullishSetup -> {
+            score += 15
+            "CALL (صعود)"
+        }
+        bearishSetup -> {
+            score += 15
+            "PUT (هبوط)"
         }
         else -> {
-            score += 10
-            "PUT (بيع)"
+            score -= 25
+            "سوق غير جيد — تعارض المؤشرات"
         }
     }
 
-    if (adx >= 25.0) score += 20 else if (adx < 18.0) score -= 15
+    score += if (adx >= 25.0) 20 else 5
+
     val clampedScore = score.coerceIn(0, 100)
+    val isBadMarket = direction.startsWith("سوق غير جيد") || clampedScore < 55
+
+    val finalDirection = if (isBadMarket && !direction.startsWith("سوق غير جيد")) {
+        "سوق غير جيد — لا تدخل"
+    } else {
+        direction
+    }
 
     val strengthLabel = when {
+        isBadMarket -> "سوق غير جيد — تجنب الدخول"
         clampedScore >= 75 -> "قوية — مناسبة للدخول"
-        clampedScore >= 55 -> "متوسطة — راقب التأكيد"
-        else -> "ضعيفة — تجنب الدخول"
+        else -> "متوسطة — راقب التأكيد"
     }
 
     return BinarySignal(
         pair = pair.uppercase().ifBlank { "USDJPY" },
-        direction = direction,
+        direction = finalDirection,
         entryTime = entry,
         duration = duration,
         strengthLabel = strengthLabel,
-        score = clampedScore
+        score = clampedScore,
+        marketStatus = if (isBadMarket) "فلتر الأمان أوقف الصفقة" else "اتجاه واضح بدون مضاعفة"
     )
 }
 
@@ -114,12 +156,28 @@ private fun QuotexSignalsScreen() {
 
     var selectedPair by remember { mutableStateOf("USDJPY") }
     var selectedDuration by remember { mutableStateOf("1m") }
-    var rsiText by remember { mutableStateOf("28") }
-    var adxText by remember { mutableStateOf("29") }
-    var emaDiffText by remember { mutableStateOf("4") }
+    var rsiText by remember { mutableStateOf("50") }
+    var adxText by remember { mutableStateOf("15") }
+    var emaDiffText by remember { mutableStateOf("0") }
+    var autoAnalyze by remember { mutableStateOf(true) }
 
     var signal by remember {
-        mutableStateOf(evaluateSignal("USDJPY", "1m", 28.0, 29.0, 4.0))
+        mutableStateOf(evaluateSignal("USDJPY", "1m", 50.0, 15.0, 0.0))
+    }
+
+    fun recompute() {
+        val rsi = rsiText.toDoubleOrNull() ?: -1.0
+        val adx = adxText.toDoubleOrNull() ?: 0.0
+        val emaDiff = emaDiffText.toDoubleOrNull() ?: 0.0
+        signal = evaluateSignal(selectedPair, selectedDuration, rsi, adx, emaDiff)
+    }
+
+    LaunchedEffect(selectedPair, selectedDuration, rsiText, adxText, emaDiffText, autoAnalyze) {
+        recompute()
+        while (autoAnalyze) {
+            delay(15_000L)
+            recompute()
+        }
     }
 
     Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
@@ -132,7 +190,7 @@ private fun QuotexSignalsScreen() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "QuotexAnalyzer — إشارات بدون مضاعفة",
+                text = "QuotexAnalyzer — تحليل تلقائي بدون مضاعفة",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
@@ -185,15 +243,13 @@ private fun QuotexSignalsScreen() {
             }
 
             Button(
-                onClick = {
-                    val rsi = rsiText.toDoubleOrNull() ?: 50.0
-                    val adx = adxText.toDoubleOrNull() ?: 20.0
-                    val emaDiff = emaDiffText.toDoubleOrNull() ?: 0.0
-                    signal = evaluateSignal(selectedPair, selectedDuration, rsi, adx, emaDiff)
-                },
+                onClick = { autoAnalyze = !autoAnalyze },
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("توليد إشارة الدخول القادمة")
+                Text(
+                    if (autoAnalyze) "التحليل التلقائي: شغال (إيقاف مؤقت)"
+                    else "التحليل التلقائي: متوقف (تشغيل)"
+                )
             }
 
             Card(
@@ -211,6 +267,7 @@ private fun QuotexSignalsScreen() {
                     Text("الدخول: ${signal.entryTime}")
                     Text("المدة: ${signal.duration}")
                     Text("قوة الإشارة: ${signal.strengthLabel} (${signal.score}/100)")
+                    Text("حالة السوق: ${signal.marketStatus}")
                     Text("النظام: دخول ثابت — من غير مضاعفة")
                 }
             }
