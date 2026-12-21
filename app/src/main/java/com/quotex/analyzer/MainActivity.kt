@@ -32,109 +32,10 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import java.util.Calendar
+import kotlinx.coroutines.withContext
 import java.util.Locale
-
-data class BinarySignal(
-    val pair: String,
-    val direction: String,
-    val entryTime: String,
-    val duration: String,
-    val strengthLabel: String,
-    val score: Int,
-    val marketStatus: String,
-    val noMartingale: Boolean = true
-)
-
-private fun evaluateSignal(
-    pair: String,
-    duration: String,
-    rsi: Double,
-    adx: Double,
-    emaDiffPips: Double,
-    leadMinutes: Int = 2
-): BinarySignal {
-    val cal = Calendar.getInstance().apply {
-        add(Calendar.MINUTE, leadMinutes)
-    }
-    val entry = String.format(
-        Locale.US,
-        "%02d:%02d",
-        cal.get(Calendar.HOUR_OF_DAY),
-        cal.get(Calendar.MINUTE)
-    )
-
-    val validRsi = rsi in 0.0..100.0
-    val weakMarket = !validRsi || adx < 18.0 || kotlin.math.abs(emaDiffPips) < 0.5
-
-    if (weakMarket) {
-        val score = (adx * 1.5).toInt().coerceIn(5, 42)
-        return BinarySignal(
-            pair = pair.uppercase().ifBlank { "USDJPY" },
-            direction = "سوق غير جيد — تجنب الدخول",
-            entryTime = entry,
-            duration = duration,
-            strengthLabel = "غير مناسبة للدخول",
-            score = score,
-            marketStatus = "تذبذب أو ضعف زخم (ADX < 18 أو فرق EMA ضعيف)"
-        )
-    }
-
-    val bullishSetup = emaDiffPips >= 0.5 && rsi <= 65.0
-    val bearishSetup = emaDiffPips <= -0.5 && rsi >= 35.0
-
-    var score = 45
-    val direction = when {
-        bullishSetup && rsi <= 35.0 -> {
-            score += 35
-            "CALL (صعود)"
-        }
-        bearishSetup && rsi >= 65.0 -> {
-            score += 35
-            "PUT (هبوط)"
-        }
-        bullishSetup -> {
-            score += 15
-            "CALL (صعود)"
-        }
-        bearishSetup -> {
-            score += 15
-            "PUT (هبوط)"
-        }
-        else -> {
-            score -= 25
-            "سوق غير جيد — تعارض المؤشرات"
-        }
-    }
-
-    score += if (adx >= 25.0) 20 else 5
-
-    val clampedScore = score.coerceIn(0, 100)
-    val isBadMarket = direction.startsWith("سوق غير جيد") || clampedScore < 55
-
-    val finalDirection = if (isBadMarket && !direction.startsWith("سوق غير جيد")) {
-        "سوق غير جيد — لا تدخل"
-    } else {
-        direction
-    }
-
-    val strengthLabel = when {
-        isBadMarket -> "سوق غير جيد — تجنب الدخول"
-        clampedScore >= 75 -> "قوية — مناسبة للدخول"
-        else -> "متوسطة — راقب التأكيد"
-    }
-
-    return BinarySignal(
-        pair = pair.uppercase().ifBlank { "USDJPY" },
-        direction = finalDirection,
-        entryTime = entry,
-        duration = duration,
-        strengthLabel = strengthLabel,
-        score = clampedScore,
-        marketStatus = if (isBadMarket) "فلتر الأمان أوقف الصفقة" else "اتجاه واضح بدون مضاعفة"
-    )
-}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -152,31 +53,54 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun QuotexSignalsScreen() {
     val pairs = listOf("USDJPY", "EURUSD", "GBPUSD", "AUDUSD")
-    val durations = listOf("1m", "5m")
+    val resolutions = listOf("1", "5")
+
+    val repository = remember { MarketRepository() }
 
     var selectedPair by remember { mutableStateOf("USDJPY") }
-    var selectedDuration by remember { mutableStateOf("1m") }
-    var rsiText by remember { mutableStateOf("50") }
-    var adxText by remember { mutableStateOf("15") }
-    var emaDiffText by remember { mutableStateOf("0") }
-    var autoAnalyze by remember { mutableStateOf(true) }
+    var selectedResolution by remember { mutableStateOf("5") }
+    var apiKey by remember { mutableStateOf("") }
+    var autoAnalyze by remember { mutableStateOf(false) }
+    var isLoading by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var analysis by remember { mutableStateOf<MarketAnalysis?>(null) }
+    var refreshTick by remember { mutableStateOf(0) }
 
-    var signal by remember {
-        mutableStateOf(evaluateSignal("USDJPY", "1m", 50.0, 15.0, 0.0))
+    suspend fun runAnalysis() {
+        val token = apiKey.trim()
+        if (token.isEmpty()) {
+            errorMessage = "أدخل مفتاح Finnhub API Token لجلب الشموع الحية."
+            return
+        }
+        isLoading = true
+        errorMessage = null
+        try {
+            val result = withContext(Dispatchers.IO) {
+                val candles = repository.fetchForexCandles(
+                    symbolInput = selectedPair,
+                    apiKey = token,
+                    resolution = selectedResolution
+                )
+                repository.analyzeCandles(selectedPair, candles)
+            }
+            analysis = result
+        } catch (e: Exception) {
+            errorMessage = e.message ?: "تعذر جلب البيانات أو تحليلها."
+        } finally {
+            isLoading = false
+        }
     }
 
-    fun recompute() {
-        val rsi = rsiText.toDoubleOrNull() ?: -1.0
-        val adx = adxText.toDoubleOrNull() ?: 0.0
-        val emaDiff = emaDiffText.toDoubleOrNull() ?: 0.0
-        signal = evaluateSignal(selectedPair, selectedDuration, rsi, adx, emaDiff)
+    LaunchedEffect(selectedPair, selectedResolution, refreshTick) {
+        if (apiKey.isNotBlank()) {
+            runAnalysis()
+        }
     }
 
-    LaunchedEffect(selectedPair, selectedDuration, rsiText, adxText, emaDiffText, autoAnalyze) {
-        recompute()
+    LaunchedEffect(autoAnalyze, selectedPair, selectedResolution, apiKey) {
         while (autoAnalyze) {
-            delay(15_000L)
-            recompute()
+            runAnalysis()
+            delay(30_000L)
         }
     }
 
@@ -190,9 +114,17 @@ private fun QuotexSignalsScreen() {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "QuotexAnalyzer — تحليل تلقائي بدون مضاعفة",
+                text = "QuotexAnalyzer — بيانات Finnhub الحية",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
+            )
+
+            OutlinedTextField(
+                value = apiKey,
+                onValueChange = { apiKey = it },
+                label = { Text("Finnhub API Token") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
             )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -206,40 +138,21 @@ private fun QuotexSignalsScreen() {
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                durations.forEach { d ->
+                resolutions.forEach { r ->
                     FilterChip(
-                        selected = selectedDuration == d,
-                        onClick = { selectedDuration = d },
-                        label = { Text("المدة $d") }
+                        selected = selectedResolution == r,
+                        onClick = { selectedResolution = r },
+                        label = { Text("فريم ${r}m") }
                     )
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            Button(
+                onClick = { refreshTick++ },
+                enabled = !isLoading,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                OutlinedTextField(
-                    value = rsiText,
-                    onValueChange = { rsiText = it },
-                    label = { Text("RSI") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = adxText,
-                    onValueChange = { adxText = it },
-                    label = { Text("ADX") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = emaDiffText,
-                    onValueChange = { emaDiffText = it },
-                    label = { Text("فرق EMA") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
+                Text(if (isLoading) "جاري التحليل..." else "تحليل الآن")
             }
 
             Button(
@@ -247,28 +160,47 @@ private fun QuotexSignalsScreen() {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    if (autoAnalyze) "التحليل التلقائي: شغال (إيقاف مؤقت)"
-                    else "التحليل التلقائي: متوقف (تشغيل)"
+                    if (autoAnalyze) "التحديث التلقائي: شغال (إيقاف)"
+                    else "التحديث التلقائي: متوقف (تشغيل)"
                 )
             }
 
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceVariant
-                )
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+            if (errorMessage != null) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.errorContainer
+                    )
                 ) {
-                    Text("الزوج: ${signal.pair}", fontWeight = FontWeight.Bold)
-                    Text("الاتجاه: ${signal.direction}")
-                    Text("الدخول: ${signal.entryTime}")
-                    Text("المدة: ${signal.duration}")
-                    Text("قوة الإشارة: ${signal.strengthLabel} (${signal.score}/100)")
-                    Text("حالة السوق: ${signal.marketStatus}")
-                    Text("النظام: دخول ثابت — من غير مضاعفة")
+                    Text(
+                        text = errorMessage.orEmpty(),
+                        modifier = Modifier.padding(16.dp),
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                }
+            }
+
+            analysis?.let { item ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("الزوج: ${item.symbol}", fontWeight = FontWeight.Bold)
+                        Text("الإشارة: ${item.signal}")
+                        Text("السبب: ${item.reason}")
+                        Text("آخر إغلاق: ${item.lastClose}")
+                        Text("توقيت الشمعة (GMT+3): ${item.lastCandleTimeGmt3}")
+                        Text("RSI(14): ${String.format(Locale.US, "%.2f", item.rsi)}")
+                        Text("EMA(9/21): ${String.format(Locale.US, "%.5f", item.emaFast)} / ${String.format(Locale.US, "%.5f", item.emaSlow)}")
+                        Text("ADX(14): ${String.format(Locale.US, "%.2f", item.adx)}")
+                        Text("النظام: دخول ثابت — بدون مضاعفة")
+                    }
                 }
             }
         }
